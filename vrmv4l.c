@@ -2642,7 +2642,9 @@ static void track_to_pose(track_t *t, pose_t *pose, float dt, float *mouth_hist,
          * whole head through a long forward/back arc, which looks like an
          * excessive head translation on models with a large head. */
         float yaw = clampf(t->yaw, -0.26f, 0.26f);
-        float pitch = clampf(t->pitch, -0.15f, 0.15f);
+        /* A large-head avatar makes even a small nod look like forward/back
+         * translation.  Keep pitch subtle; yaw retains the full response. */
+        float pitch = clampf(t->pitch * 0.25f, -0.04f, 0.04f);
         quat qy, qx, qhead;
         float a, w;
         if (t->lost > 40) { yaw = 0.0f; pitch = 0.0f; }
