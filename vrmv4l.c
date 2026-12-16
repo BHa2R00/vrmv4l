@@ -1392,6 +1392,16 @@ static vec3 skin_vec(mat4 m, vec3 p) {
               m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z);
 }
 
+/* Positions need the full affine transform.  Dropping the joint matrix
+ * translation rotates vertices around the model origin instead of the bone,
+ * which makes the head fly away from the body as soon as a joint rotates.
+ * Normals must continue to use skin_vec(), since directions have no offset. */
+static vec3 skin_point(mat4 m, vec3 p) {
+    vec3 r = skin_vec(m, p);
+    r.x += m.m[12]; r.y += m.m[13]; r.z += m.m[14];
+    return r;
+}
+
 static void prim_skin(prim_t *pr, skin_t *sk, float *w) {
     int v, j, t, nt = pr->ntarget;
     if (pr->shared) return; /* computed by the primitive owning the buffers */
@@ -1444,7 +1454,7 @@ static void prim_skin(prim_t *pr, skin_t *sk, float *w) {
                 if (ji >= sk->njoints) continue;
                 {
                     mat4 *jm = &sk->joint_mat[ji];
-                    pacc = v3add(pacc, v3scale(skin_vec(*jm, p), wt));
+                    pacc = v3add(pacc, v3scale(skin_point(*jm, p), wt));
                     nacc = v3add(nacc, v3scale(skin_vec(*jm, n), wt));
                 }
             }
