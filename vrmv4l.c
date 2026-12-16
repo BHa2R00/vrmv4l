@@ -9098,6 +9098,7 @@ typedef struct {
     quat neck_rot;               /* small extra neck rotation */
     quat eye_rot[2];             /* left,right eye rotations */
     float body_yaw;
+    int face_only;              /* fixed lowered arms, face tracking only */
 } pose_t;
 
 static void pose_reset(pose_t *p) {
@@ -9132,6 +9133,24 @@ static void gltf_update_world(gltf_t *g) {
  *   w = clamp(t*a,0,1), i = target^-1 * bone, bone = slerp(bone,target,w)
  * Replacing instead of compounding keeps the motion small. */
 
+/* Keep the arms straight down in face-only mode.  VRM 0.x faces -Z and its
+ * canonical left arm points towards -X; VRM 1.0 reverses that convention.
+ * Rotate both upper arms towards -Y, while lower arms and hands retain their
+ * model rest rotations and are never touched by the face tracker. */
+static void gltf_apply_faceonly_arms(gltf_t *g)
+{
+    static const int bones[2] = { HB_LEFTUPPERARM, HB_RIGHTUPPERARM };
+    float sign = g->vrm.is_vrm0 ? 1.0f : -1.0f;
+    int i;
+    for (i = 0; i < 2; i++) {
+        int node = g->vrm.bone_node[bones[i]];
+        float angle = (i == 0 ? sign : -sign) * 1.25f;
+        if (node >= 0 && node < g->node_count)
+            g->nodes[node].r = quat_mul(g->nodes[node].r,
+                                        quat_axis_angle(v3(0, 0, 1), angle));
+    }
+}
+
 /* apply facial pose to node rotations and expression morph weights */
 static void gltf_apply_pose(gltf_t *g, pose_t *p) {
     int i;
@@ -9163,8 +9182,10 @@ static void gltf_apply_pose(gltf_t *g, pose_t *p) {
     /* Eye bones are NOT rotated: the iris and highlight are separate primitives and rotating the eye joint drags them out of the socket. Kalidoface also leaves them alone unless pupil tracking is on. */
     (void)eL;
     (void)eR;
+    if (p->face_only) gltf_apply_faceonly_arms(g);
     if (hips >= 0 && hips < g->node_count) {
-        g->nodes[hips].r = quat_mul(g->nodes[hips].r, quat_axis_angle(v3(0, 1, 0), p->body_yaw));
+        g->nodes[hips].r = quat_mul(g->nodes[hips].r,
+                                    quat_axis_angle(v3(0, 1, 0), p->face_only ? 0.0f : p->body_yaw));
     }
     gltf_update_world(g);
 }
@@ -22906,6 +22927,7 @@ typedef struct {
     pose_t pose;
     float mouth_hist[8];
     int tracking;
+    int face_only;
     int show_cam;
     int show_hud;
     int show_overlay;
@@ -22937,6 +22959,7 @@ static const char *USAGE =
     "  --no-camera        run without a webcam (idle animation only)\n"
     "  --vulkan           use Vulkan 1.1 (Intel ANV) when available\n"
     "  --no-track         open the camera but do not drive the avatar\n"
+    "  --faceonly         frame head-to-chest, track face only, arms lowered\n"
     "  --test-track       drive the tracker from a synthetic face (testing)\n"
     "  --verify           run the face-gate self test and exit\n"
     "  --help             show this help and exit\n"
@@ -22957,8 +22980,29 @@ static const char *USAGE =
     "  ./vrmv4l --model model/bha2r.vrm\n";
 
 /* orbit center: the head bone if present, else a point on the torso */
+static float app_faceonly_distance(app_t *a)
+{
+    int chest = a->g->vrm.bone_node[HB_UPPERCHEST];
+    float top, bottom, span;
+    if (!a->g->bounds_ready || chest < 0 || chest >= a->g->node_count) return 0.62f;
+    top = a->g->bmax.y;
+    bottom = a->g->world[chest].m[13] - 0.04f;
+    span = top - bottom;
+    if (span < 0.20f) span = 0.20f;
+    return clampf(span / (2.0f * tanf(0.75f * 0.5f)) * 1.10f, 0.30f, 1.50f);
+}
+
 static vec3 app_center(app_t *a) {
     int hb = a->g->vrm.bone_node[HB_HEAD];
+    if (a->face_only && a->g->bounds_ready) {
+        int chest = a->g->vrm.bone_node[HB_UPPERCHEST];
+        if (hb >= 0 && hb < a->g->node_count && chest >= 0 && chest < a->g->node_count) {
+            float bottom = a->g->world[chest].m[13] - 0.04f;
+            return v3(a->g->world[hb].m[12],
+                      (a->g->bmax.y + bottom) * 0.5f,
+                      (a->g->world[hb].m[14] + a->g->world[chest].m[14]) * 0.5f);
+        }
+    }
     if (hb >= 0 && hb < a->g->node_count && a->g->world) {
         mat4 wm = a->g->world[hb];
         return v3(wm.m[12], wm.m[13] + 0.03f, wm.m[14]);
@@ -23488,6 +23532,7 @@ int main(int argc, char **argv) {
     const char *camera = "/dev/video0";
     int cam_w = 640, cam_h = 480;
     int use_camera = 1, use_tracking = 1;
+    int face_only = 0;
     int test_track = 0;
 #ifdef HAVE_VULKAN
     int want_vk = 0;
@@ -23525,6 +23570,8 @@ int main(int argc, char **argv) {
             use_camera = 0; use_tracking = 0;
         } else if (arg_match(argv[i], "--no-track")) {
             use_tracking = 0;
+        } else if (arg_match(argv[i], "--faceonly")) {
+            face_only = 1;
         } else if (argv[i][0] == 45) {
             fprintf(stderr, "vrmv4l: unknown option %s (try --help)\n", argv[i]);
             return 2;
@@ -23551,6 +23598,8 @@ int main(int argc, char **argv) {
     app.textures = tex_load_all(app.g, &app.ntex);
     msg("textures: %d", app.ntex);
     pose_reset(&app.pose);
+    app.pose.face_only = face_only;
+    app.face_only = face_only;
     track_init(&app.track);
     app.tracking = use_tracking || (test_track != 0);
     app.show_cam = 1;
@@ -23579,7 +23628,8 @@ int main(int argc, char **argv) {
             float hgt = app.g->bmax.y - app.g->bmin.y;
             float rad = 0.5f * fmaxf(hgt, fmaxf(app.g->bmax.x - app.g->bmin.x, app.g->bmax.z - app.g->bmin.z));
             app.dist = rad / sinf(0.75f * 0.5f) * 1.15f;
-            if (app.dist > 0.85f) app.dist = 0.85f; /* face focused by default */
+            if (app.face_only) app.dist = app_faceonly_distance(&app);
+            else if (app.dist > 0.85f) app.dist = 0.85f; /* face focused by default */
             app.pitch = 0.05f;
         }
     }
@@ -23695,7 +23745,11 @@ int main(int argc, char **argv) {
                 else if (ks == XK_h || ks == XK_H) app.show_hud = !app.show_hud;
                 else if (ks == XK_t || ks == XK_T) app.show_overlay = !app.show_overlay;
                 else if (ks == XK_c || ks == XK_C) app.show_cam = !app.show_cam;
-                else if (ks == XK_r || ks == XK_R) { app.yaw = 0; app.pitch = 0.06f; if (app.g->bounds_ready) app.dist = (app.g->bmax.y - app.g->bmin.y) * 0.72f; }
+                else if (ks == XK_r || ks == XK_R) {
+                    app.yaw = 0; app.pitch = 0.06f;
+                    if (app.face_only) app.dist = app_faceonly_distance(&app);
+                    else if (app.g->bounds_ready) app.dist = (app.g->bmax.y - app.g->bmin.y) * 0.72f;
+                }
             } else if (ev.type == ButtonPress) {
                 if (ev.xbutton.button == Button1) {
                     app.drag = 1; app.last_mx = ev.xbutton.x; app.last_my = ev.xbutton.y;
