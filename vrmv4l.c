@@ -2628,18 +2628,21 @@ static void track_to_pose(track_t *t, pose_t *pose, float dt, float *mouth_hist,
         t->roll = 0.0f;   /* no head tilt: only small up/down and left/right */
         t->brow_raise = clampf(-midy * 1.5f - 0.15f, 0.0f, 1.0f);
     }
-    {   /* small nod on the neck, small turn on the head: no translation, no tilt */
+    {   /* Nod at the head joint, not the neck: rotating the neck sweeps the
+         * whole head through a long forward/back arc, which looks like an
+         * excessive head translation on models with a large head. */
         float yaw = clampf(t->yaw, -0.26f, 0.26f);
         float pitch = clampf(t->pitch, -0.15f, 0.15f);
-        quat qy, qx;
+        quat qy, qx, qhead;
         float a, w;
         if (t->lost > 40) { yaw = 0.0f; pitch = 0.0f; }
         qy = quat_axis_angle(v3(0, 1, 0), -yaw);
         qx = quat_axis_angle(v3(1, 0, 0), pitch);
+        qhead = quat_mul(qy, qx);
         a = 0.6f + clampf(fabsf(yaw + pitch) * 40.0f, 0.0f, 1.0f) * 0.4f;
         w = clampf((0.04f + dt * 4.0f) * a, 0.0f, 1.0f);
-        pose->head_rot = quat_slerp(pose->head_rot, qy, w);
-        pose->neck_rot = quat_slerp(pose->neck_rot, qx, w);
+        pose->head_rot = quat_slerp(pose->head_rot, qhead, w);
+        pose->neck_rot = quat_slerp(pose->neck_rot, quat_id(), w);
     }
     /* pupils follow the head only while both eyes are open */
     if (o_l > 0.5f && o_r > 0.5f) {
