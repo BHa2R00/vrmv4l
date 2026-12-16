@@ -2,28 +2,18 @@
  * vrmv4l.c -- Minimal VRM (1.0 / 0.x) avatar viewer driven by a V4L2 webcam,
  *             with mouse orbit-drag + wheel zoom.
  *
- * Single file C99 program.  Third-party libs used: X11+GLX (OpenGL 3.3 core),
- * libpng (embedded PNG textures), libjpeg (MJPEG camera frames), freetype2 (HUD).
- * All glTF/VRM parsing, skinning, morphing, face tracking and rendering
- * are implemented here from scratch.
+ * Single-translation-unit C99 program.  System libraries: X11+GLX
+ * (OpenGL 3.3 core) and libm.  PNG/JPEG decoding and the HUD bitmap font
+ * are vendored as source headers; no external image or font libraries are
+ * required.  glTF/VRM parsing, skinning, morphing, face tracking and
+ * rendering are implemented here.
  *
- * build: gcc -O2 -o vrmv4l vrmv4l.c -lGL -lX11 -lpng -ljpeg -lfreetype -lm
+ * build: gcc -O2 -o vrmv4l vrmv4l.c -lGL -lX11 -lm
  *
  * This program renders VRM 1.0 (VRMC_vrm) avatars and also accepts legacy
  * VRM 0.x (VRM) files: 0.x models are rotated 180 deg about Y and their
  * humanoid/blendshape tables are mapped onto the 1.0 conventions.
  */
-/* Image and text back-ends are enabled by default; define NO_PNG / NO_JPEG /
- * NO_FREETYPE to build without them. */
-#ifndef NO_PNG
-#define HAVE_PNG 1
-#endif
-#ifndef NO_JPEG
-#define HAVE_JPEG 1
-#endif
-#ifndef NO_FREETYPE
-#define HAVE_FREETYPE 1
-#endif
 #define _GNU_SOURCE 1
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,26 +36,19 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/glx.h>
-#ifdef HAVE_PNG
-#include <png.h>
-#endif
-#ifdef HAVE_JPEG
-#include <stdio.h>
-#include <jpeglib.h>
-#endif
-#ifdef HAVE_FREETYPE
-#if defined(__has_include)
-#if __has_include(<ft2build.h>)
-#include <ft2build.h>
-#else
-#include <freetype2/ft2build.h>
-#endif
-#else
-#include <ft2build.h>
-#endif
-#include FT_FREETYPE_H
-#endif
 #include <libgen.h>
+#include <limits.h>
+
+/* Vendored source dependencies: only the decoders used by VRM textures and
+ * MJPEG camera frames are compiled.  No file I/O or image writer is needed. */
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#include "stb_image.h"
+#include "font8x8_basic.h"
 typedef struct jval jval;
 
 /* ==========================================================================
@@ -440,125 +423,21 @@ static unsigned char *base64_decode(const char *s, size_t n, size_t *outlen) {
 }
 
 typedef struct {
-    int w, h, comp;      /* comp = 3 (rgb) or 4 (rgba) */
+    int w, h, comp;      /* decoded output is always 4-component RGBA */
     unsigned char *px;
 } image_t;
 
-#ifdef HAVE_PNG
-struct png_memsrc { const unsigned char *d; size_t n, i; };
-static void png_read_mem_cb(png_structp png, png_bytep out, png_size_t n) {
-    struct png_memsrc *m = (struct png_memsrc *)png_get_io_ptr(png);
-    size_t avail = m->n - m->i;
-    if (n > avail) n = avail;
-    memcpy(out, m->d + m->i, n);
-    m->i += n;
-}
-static unsigned char *decode_png(const unsigned char *data, size_t len,
-                                 int *ow, int *oh, int *ocomp) {
-    png_structp png; png_infop info; struct png_memsrc src;
-    png_bytep *rows = 0; unsigned char *px = 0, *rp = 0;
-    int w, h, ct, bd, ch, y, stride;
-    png = png_create_read_struct(PNG_LIBPNG_VER_STRING, 0, 0, 0);
-    if (!png) return 0;
-    info = png_create_info_struct(png);
-    if (!info) { png_destroy_read_struct(&png, 0, 0); return 0; }
-    if (setjmp(png_jmpbuf(png))) {
-        png_destroy_read_struct(&png, &info, 0); free(rows); free(px); return 0;
-    }
-    src.d = data; src.n = len; src.i = 0;
-    png_set_read_fn(png, &src, png_read_mem_cb);
-    png_read_info(png, info);
-    w = (int)png_get_image_width(png, info);
-    h = (int)png_get_image_height(png, info);
-    ct = png_get_color_type(png, info);
-    bd = png_get_bit_depth(png, info);
-    if (ct == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
-    if (ct == PNG_COLOR_TYPE_GRAY && bd < 8) png_set_expand_gray_1_2_4_to_8(png);
-    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
-    if (bd == 16) png_set_strip_16(png);
-    if (ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
-    png_set_expand(png);
-    png_read_update_info(png, info);
-    ch = (int)png_get_channels(png, info);
-    stride = w * ch;
-    px = xmalloc((size_t)stride * (size_t)h + 1);
-    rows = xmalloc(sizeof(png_bytep) * (size_t)h);
-    for (y = 0; y < h; y++) rows[y] = px + (size_t)y * (size_t)stride;
-    png_read_image(png, rows);
-    png_read_end(png, 0);
-    png_destroy_read_struct(&png, &info, 0);
-    free(rows);
-    if (ch == 1 || ch == 2) { /* make at least rgb */
-        int nc = (ch == 2) ? 4 : 3;
-        rp = xmalloc((size_t)w * (size_t)h * (size_t)nc);
-        for (y = 0; y < w * h; y++) {
-            unsigned char g = px[y];
-            rp[y * nc + 0] = g;
-            if (nc > 1) rp[y * nc + 1] = g;
-            if (nc > 2) rp[y * nc + 2] = g;
-            if (nc == 4) rp[y * nc + 3] = px[y * 2 + 1];
-        }
-        free(px); px = rp; ch = nc;
-    }
-    *ow = w; *oh = h; *ocomp = ch;
-    return px;
-}
-#endif
-
-#ifdef HAVE_JPEG
-struct jpeg_err_mgr { struct jpeg_error_mgr pub; jmp_buf jb; };
-static void jpeg_err_exit(j_common_ptr ci) {
-    struct jpeg_err_mgr *e = (struct jpeg_err_mgr *)ci->err;
-    longjmp(e->jb, 1);
-}
-static unsigned char *decode_jpeg(const unsigned char *data, size_t len,
-                                  int *ow, int *oh, int *ocomp) {
-    struct jpeg_decompress_struct ci;
-    struct jpeg_err_mgr em;
-    unsigned char *px = 0, *tmp = 0;
-    int y, ch;
-    ci.err = jpeg_std_error(&em.pub);
-    em.pub.error_exit = jpeg_err_exit;
-    if (setjmp(em.jb)) { jpeg_destroy_decompress(&ci); free(px); return 0; }
-    jpeg_create_decompress(&ci);
-    jpeg_mem_src(&ci, (unsigned char *)data, (unsigned long)len);
-    jpeg_read_header(&ci, TRUE);
-    ci.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&ci);
-    ch = ci.output_components;
-    px = xmalloc((size_t)ci.output_width * (size_t)ci.output_height * (size_t)ch + 1);
-    tmp = xmalloc((size_t)ci.output_width * (size_t)ch + 1);
-    y = 0;
-    while (ci.output_scanline < ci.output_height) {
-        unsigned char *rowp = tmp;
-        jpeg_read_scanlines(&ci, &rowp, 1);
-        memcpy(px + (size_t)y * (size_t)ci.output_width * (size_t)ch, tmp,
-               (size_t)ci.output_width * (size_t)ch);
-        y++;
-    }
-    jpeg_finish_decompress(&ci);
-    *ow = (int)ci.output_width; *oh = (int)ci.output_height; *ocomp = ch;
-    jpeg_destroy_decompress(&ci);
-    free(tmp);
-    return px;
-}
-#endif
-
 static image_t *image_decode(const unsigned char *data, size_t len) {
-    image_t *im = xcalloc(1, sizeof(image_t));
-    unsigned char *px = 0;
-    int w = 0, h = 0, ch = 0;
-    if (len > 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
-#ifdef HAVE_PNG
-        px = decode_png(data, len, &w, &h, &ch);
-#endif
-    } else if (len > 3 && data[0] == 0xFF && data[1] == 0xD8) {
-#ifdef HAVE_JPEG
-        px = decode_jpeg(data, len, &w, &h, &ch);
-#endif
-    }
-    if (!px) { free(im); return 0; }
-    im->w = w; im->h = h; im->comp = ch; im->px = px;
+    image_t *im;
+    unsigned char *px;
+    int w = 0, h = 0, source_comp = 0;
+    if (!data || len == 0 || len > (size_t)INT_MAX) return 0;
+    /* RGBA output covers both VRM textures and MJPEG frames; the camera
+     * reader simply consumes the first three components. */
+    px = stbi_load_from_memory(data, (int)len, &w, &h, &source_comp, 4);
+    if (!px) return 0;
+    im = xcalloc(1, sizeof(image_t));
+    im->w = w; im->h = h; im->comp = 4; im->px = px;
     return im;
 }
 
@@ -2130,19 +2009,17 @@ static void cam_upload(cam_t *c, int w, int h) {
  * Build
  * ---------------------------------------------------------------------------
  *
- *   gcc -O2 -o vrmv4l vrmv4l.cpp -lGL -lX11 -lpng -ljpeg -lfreetype -lm
+ *   gcc -O2 -o vrmv4l vrmv4l.c -lGL -lX11 -lm
  *
  * or with g++ (the source is valid C++ as well):
  *
- *   g++ -O2 -o vrmv4l vrmv4l.cpp -lGL -lX11 -lpng -ljpeg -lfreetype -lm
+ *   g++ -O2 -o vrmv4l vrmv4l.cpp -lGL -lX11 -lm
  *
  * The source is plain C99/C++ (no C++ features are used).  Compile it either
  * as C or as C++; the .c or .cpp suffix only picks the default language.
  *
- * Requirements: OpenGL 3.3 core (GLX), Xlib, libpng, libjpeg, freetype2.
- * Without libpng/libjpeg add -DNO_PNG -DNO_JPEG (VRM textures are then
- * rendered untextured and camera frames must be JPEG-free fourcc);
- * without freetype add -DNO_FREETYPE (no on-screen text).
+ * Requirements: OpenGL 3.3 core (GLX), Xlib and libm.  PNG/JPEG decoding
+ * and the basic-Latin HUD font are included as vendored source headers.
  *
  * Run
  * ---
@@ -2670,96 +2547,51 @@ static void track_to_pose(track_t *t, pose_t *pose, float dt, float *mouth_hist,
 }
 
 /* ==========================================================================
- * 11. on-screen text (FreeType, optional)
+ * 11. on-screen text (vendored 8x8 bitmap font, no font library)
  * ========================================================================== */
 typedef struct {
     unsigned int tex;
     int x, y, w, h;
 } hud_text_t;
 
-#ifdef HAVE_FREETYPE
-static FT_Library ft_lib;
-static FT_Face ft_face;
-#endif
-
-static int text_init(void) {
-#ifdef HAVE_FREETYPE
-    static const char *paths[] = {
-        "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
-        "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
-        "/usr/share/fonts/liberation-fonts/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        0
-    };
-    int i;
-    if (FT_Init_FreeType(&ft_lib)) return -1;
-    for (i = 0; paths[i]; i++) {
-        if (FT_New_Face(ft_lib, paths[i], 0, &ft_face) == 0) break;
-    }
-    if (paths[i] == 0) { msg("text: no usable font found"); return -1; }
-    { /* pick a unicode charmap */
-        int ci;
-        for (ci = 0; ci < ft_face->num_charmaps; ci++) {
-            FT_CharMap cm = ft_face->charmaps[ci];
-            if (cm->encoding == FT_ENCODING_UNICODE) { FT_Set_Charmap(ft_face, cm); break; }
+/* Render one UTF-8 line into an RGBA texture.  Basic Latin uses the embedded
+ * public-domain font; a non-ASCII codepoint is represented by '?'. */
+static int text_line(const char *utf8, int r, int g, int b, hud_text_t *out) {
+    unsigned char chars[256];
+    int ng = 0, i, row, col;
+    const unsigned char *p = (const unsigned char *)utf8;
+    const int scale = 2;
+    int W, H;
+    unsigned char *buf;
+    out->w = out->h = 0;
+    while (*p && ng < (int)sizeof(chars)) {
+        unsigned int c = *p++;
+        if (c < 0x80) {
+            chars[ng++] = (unsigned char)c;
+        } else {
+            int extra = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 :
+                        (c & 0xF8) == 0xF0 ? 3 : 0;
+            while (extra-- > 0 && (*p & 0xC0) == 0x80) p++;
+            chars[ng++] = '?';
         }
     }
-    FT_Set_Pixel_Sizes(ft_face, 0, 14);
-    msg("text: font %s, charmaps %d, glyphs %ld", ft_face->family_name, (int)ft_face->num_charmaps, (long)ft_face->num_glyphs);
-    return 0;
-#else
-    return -1;
-#endif
-}
-
-/* render one UTF-8 line into a texture; returns 0 on success */
-static int text_line(const char *utf8, int r, int g, int b, hud_text_t *out) {
-#ifdef HAVE_FREETYPE
-    const char *p = utf8;
-    int pen = 0, maxh = 0;
-    typedef struct { int ch, x; } gl_t;
-    gl_t gl[256];
-    int ng = 0, i;
-    unsigned char *buf;
-    int W, H;
-    while (*p && ng < 256) {
-        int cp = (unsigned char)*p;
-        FT_UInt gi;
-        if (cp >= 0xF0) { cp = ((cp & 7) << 18) | ((p[1] & 63) << 12) | ((p[2] & 63) << 6) | (p[3] & 63); p += 4; }
-        else if (cp >= 0xE0) { cp = ((cp & 15) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); p += 3; }
-        else if (cp >= 0xC0) { cp = ((cp & 31) << 6) | (p[1] & 63); p += 2; }
-        else p++;
-        gi = FT_Get_Char_Index(ft_face, (FT_ULong)cp);
-        if (FT_Load_Glyph(ft_face, gi, FT_LOAD_RENDER)) continue;
-        gl[ng].ch = (int)gi; gl[ng].x = pen;
-        pen += (int)(ft_face->glyph->advance.x >> 6);
-        ng++;
-        if ((int)ft_face->glyph->bitmap.rows > maxh) maxh = (int)ft_face->glyph->bitmap.rows;
-    }
     if (ng == 0) return -1;
-    W = pen + 4; H = maxh + 8;
+    W = ng * 8 * scale + 4;
+    H = 8 * scale + 4;
     buf = xcalloc((size_t)W * (size_t)H * 4, 1);
     for (i = 0; i < ng; i++) {
-        FT_Bitmap *bm;
-        int gx, gy, y, x;
-        if (FT_Load_Glyph(ft_face, (FT_UInt)gl[i].ch, FT_LOAD_RENDER)) continue;
-        bm = &ft_face->glyph->bitmap;
-        gx = gl[i].x + (int)ft_face->glyph->bitmap_left;
-        gy = 2 + (int)ft_face->glyph->bitmap_top;
-        for (y = 0; y < (int)bm->rows; y++) {
-            for (x = 0; x < (int)bm->width; x++) {
-                int dstx = gx + x, dsty = gy - y;
-                unsigned char a;
-                unsigned char *d;
-                if (dstx < 0 || dstx >= W || dsty < 0 || dsty >= H) continue;
-                a = bm->buffer[y * bm->pitch + x];
-                if (a == 0) continue;
-                d = buf + ((size_t)dsty * (size_t)W + (size_t)dstx) * 4;
-                d[0] = (unsigned char)((d[0] * (255 - a) + r * a) / 255);
-                d[1] = (unsigned char)((d[1] * (255 - a) + g * a) / 255);
-                d[2] = (unsigned char)((d[2] * (255 - a) + b * a) / 255);
-                d[3] = (unsigned char)((int)d[3] + a > 255 ? 255 : (unsigned char)((int)d[3] + a));
+        for (row = 0; row < 8; row++) {
+            unsigned char bits = font8x8_basic[chars[i]][row];
+            for (col = 0; col < 8; col++) {
+                int dx, dy;
+                if ((bits & (1u << col)) == 0) continue;
+                for (dy = 0; dy < scale; dy++) for (dx = 0; dx < scale; dx++) {
+                    int x = 2 + i * 8 * scale + col * scale + dx;
+                    int y = 2 + row * scale + dy;
+                    unsigned char *d = buf + ((size_t)y * (size_t)W + (size_t)x) * 4;
+                    d[0] = (unsigned char)r; d[1] = (unsigned char)g;
+                    d[2] = (unsigned char)b; d[3] = 255;
+                }
             }
         }
     }
@@ -2767,18 +2599,14 @@ static int text_line(const char *utf8, int r, int g, int b, hud_text_t *out) {
     glBindTexture(GL_TEXTURE_2D, out->tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_2D, 0);
     free(buf);
     out->w = W; out->h = H;
     return 0;
-#else
-    (void)utf8; (void)r; (void)g; (void)b; (void)out;
-    return -1;
-#endif
 }
 
 /* draw an axis aligned textured quad in pixel coordinates */
@@ -2846,7 +2674,6 @@ static const char *USAGE =
     "  --no-camera        run without a webcam (idle animation only)\n"
     "  --vulkan           use Vulkan 1.1 (Intel ANV) when available\n"
     "  --no-track         open the camera but do not drive the avatar\n"
-    "  --screenshot <png> save a frame to a PNG file and exit (testing)\n"
     "  --test-track       drive the tracker from a synthetic face (testing)\n"
     "  --verify           run the face-gate self test and exit\n"
     "  --help             show this help and exit\n"
@@ -2861,7 +2688,7 @@ static const char *USAGE =
     "  Q / ESC            quit\n"
     "\n"
     "Build:\n"
-    "  gcc -O2 -o vrmv4l vrmv4l.c -lGL -lX11 -lpng -ljpeg -lfreetype -I/usr/include/freetype2 -lm\n"
+    "  gcc -O2 -o vrmv4l vrmv4l.c -lGL -lX11 -lm\n"
     "\n"
     "Example:\n"
     "  ./vrmv4l --model model/bha2r.vrm\n";
@@ -2957,7 +2784,7 @@ static void app_draw_overlay(app_t *a) {
 static void app_draw_text(app_t *a, int x, int y) {
     int i;
     for (i = 0; i < a->ntxt; i++) {
-        draw_quad_px(x, y + i * 18, a->txt[i].w, a->txt[i].h, a->txt[i].tex, 1.0f, 1.0f, 0.92f, a->win_w, a->win_h, 1, 1);
+        draw_quad_px(x, y + i * 18, a->txt[i].w, a->txt[i].h, a->txt[i].tex, 1.0f, 1.0f, 0.92f, a->win_w, a->win_h, 0, 1);
     }
 }
 
@@ -2992,38 +2819,6 @@ static void app_hud(app_t *a, const char *status) {
 }
 
 /* create an X11 window with an OpenGL 3.3 core context */
-/* write the current framebuffer to a PNG file (for testing / documentation) */
-static int save_screenshot(int w, int h, const char *path) {
-#ifdef HAVE_PNG
-    unsigned char *px = xmalloc((size_t)w * (size_t)h * 4 + 4);
-    png_structp png; png_infop info;
-    FILE *fp;
-    int y;
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    fp = fopen(path, "wb");
-    if (!fp) { free(px); return -1; }
-    png = png_create_write_struct(PNG_LIBPNG_VER_STRING, 0, 0, 0);
-    if (!png) { fclose(fp); free(px); return -1; }
-    info = png_create_info_struct(png);
-    if (!info) { png_destroy_write_struct(&png, 0); fclose(fp); free(px); return -1; }
-    if (setjmp(png_jmpbuf(png))) { png_destroy_write_struct(&png, &info); fclose(fp); free(px); return -1; }
-    png_init_io(png, fp);
-    png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 8, PNG_COLOR_TYPE_RGBA,
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png, info);
-    for (y = h - 1; y >= 0; y--) png_write_row(png, px + (size_t)y * (size_t)w * 4);
-    png_write_end(png, 0);
-    png_destroy_write_struct(&png, &info);
-    fclose(fp);
-    free(px);
-    return 0;
-#else
-    (void)w; (void)h; (void)path;
-    return -1;
-#endif
-}
-
 static int glx_init(app_t *a, Display **out_dpy, Window *out_win, GLXContext *out_ctx, int w, int h) {
     Display *dpy;
     int fb_attr[] = {
@@ -3430,9 +3225,6 @@ int main(int argc, char **argv) {
     const char *camera = "/dev/video0";
     int cam_w = 640, cam_h = 480;
     int use_camera = 1, use_tracking = 1;
-    const char *shot_path = 0;
-    int shot_countdown = -1;
-    int shot_frames = 0;
     int test_track = 0;
 #ifdef HAVE_VULKAN
     int want_vk = 0;
@@ -3468,9 +3260,6 @@ int main(int argc, char **argv) {
 #endif
         } else if (arg_match(argv[i], "--no-camera")) {
             use_camera = 0; use_tracking = 0;
-        } else if (arg_match(argv[i], "--screenshot") && i + 1 < argc) {
-            shot_path = argv[++i];
-            shot_countdown = getenv("VRMV4L_SHOT_DELAY") ? atoi(getenv("VRMV4L_SHOT_DELAY")) : 8;
         } else if (arg_match(argv[i], "--no-track")) {
             use_tracking = 0;
         } else if (argv[i][0] == 45) {
@@ -3496,7 +3285,6 @@ int main(int argc, char **argv) {
 #endif
     if (glx_init(&app, &dpy, &win, &ctx, win_w, win_h) != 0) die("cannot initialise OpenGL");
     renderer_init();
-    if (text_init() != 0) msg("text: disabled");
     app.textures = tex_load_all(app.g, &app.ntex);
     msg("textures: %d", app.ntex);
     pose_reset(&app.pose);
@@ -3724,19 +3512,7 @@ int main(int argc, char **argv) {
         app_draw_overlay(&app);
         app_hud(&app, app.tracking ? (app.face_ok ? "tracking face" : "no face") : "idle");
         glEnable(GL_DEPTH_TEST);
-        if (shot_path && shot_countdown == 0 && shot_frames < 1) {
-            char pn[512];
-            shot_frames++;
-            sprintf(pn, "%s", shot_path);
-            save_screenshot(app.win_w, app.win_h, pn);
-            if (getenv("VRMV4L_DUMP_FRAME") && app.cam.rgb) {
-                FILE *cf = fopen(getenv("VRMV4L_DUMP_FRAME"), "wb");
-                if (cf) { fwrite(app.cam.rgb, 1, (size_t)app.cam.width * app.cam.height * 3, cf); fclose(cf); msg("dumped raw camera frame"); }
-            }
-            running = 0;
-        }
         glXSwapBuffers(dpy, win);
-        if (shot_countdown > 0) shot_countdown--;
         app.frames++;
         fps_frames++;
         if (now - fps_timer > 0.5) {
@@ -3759,26 +3535,21 @@ int main(int argc, char **argv) {
  * Build
  * ===========================================================================
  *
- *   gcc -O2 -o vrmv4l vrmv4l.c   -lGL -lX11 -lpng -ljpeg -lfreetype -I/usr/include/freetype2 -lm
- *   gcc -O2 -DHAVE_VULKAN -o vrmv4l vrmv4l.c -lGL -lX11 -lpng -ljpeg -lfreetype -I/usr/include/freetype2 -ldl -lm   # + Vulkan
- *   g++ -O2 -o vrmv4l vrmv4l.cpp -lGL -lX11 -lpng -ljpeg -lfreetype -I/usr/include/freetype2 -lm
+ *   gcc -O2 -o vrmv4l vrmv4l.c -lGL -lX11 -lm
+ *   gcc -O2 -DHAVE_VULKAN -o vrmv4l vrmv4l.c -lGL -lX11 -ldl -lm   # + Vulkan
+ *   g++ -O2 -o vrmv4l vrmv4l.cpp -lGL -lX11 -lm
  *
  * The source is plain C99 that also compiles as C++ (g++ needs
  * -fpermissive as well); the .c / .cpp suffix only selects the language.
  *
- * Only optional back-ends may be switched off:
- *   -DNO_PNG       no PNG textures (VRM textures are drawn untextured)
- *   -DNO_JPEG      no JPEG (camera MJPEG frames are then skipped)
- *   -DNO_FREETYPE  no on-screen text
- *
- * Requirements: OpenGL 3.3 core (GLX), Xlib, libpng, libjpeg, freetype2.
+ * Requirements: OpenGL 3.3 core (GLX), Xlib and libm.  PNG/JPEG decoding
+ * and the basic-Latin HUD font are included as vendored source headers.
  *
  * Run:
  *   ./vrmv4l --help
  *   ./vrmv4l --model model/bha2r.vrm              # VRM 1.0
  *   ./vrmv4l --model model/quu.vrm               # VRM 0.x
  *   ./vrmv4l --model model/bha2r.vrm --no-camera # no webcam
- *   ./vrmv4l --model model/bha2r.vrm --screenshot shot.png   # grab a frame
  *
  * Drag with the left mouse button to orbit the avatar, use the wheel to zoom.
  * Keys: H toggles the HUD, T the tracking overlay, C the camera preview,
